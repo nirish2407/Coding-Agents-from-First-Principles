@@ -1,6 +1,8 @@
 # Coding-Agents-from-First-Principles
 Practical: Scalable Computing Systems and Applications in AI, Big Data and HPC
 
+## Coding Agent - Project Structure
+
 ```text
 coding_agent/
 │
@@ -19,3 +21,24 @@ coding_agent/
 ├── config.py          # Configuration
 └── prompts.py         # System prompts
 ```
+
+## Open-Weight LLM Models (Coding)
+
+- Qwen2.5-Coder
+- Qwen3-Coder
+- Qwen3.5
+- Qwen3.8
+- Qwen3-Coder-Next
+- CodeGemma
+- Granite Code
+- Granite 4.1
+- StarCoder2
+- DeepSeek-Coder-V2-Lite
+- CodeLlama
+- OpenCoder
+- Seed-Coder
+- Yi-Coder
+- GPT-OSS
+- Codestral 2
+- Devstral Small 2
+- Flint
