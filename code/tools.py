@@ -11,3 +11,513 @@ Responsibilities:
 - Map tool names to their corresponding Python functions.
 - Provide a centralized interface for managing available tools.
 """
+
+from __future__ import annotations
+
+import re
+import shlex
+import subprocess
+import sys
+from abc import ABC, abstractmethod
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from config import ToolConfig
+from memory import LongTermMemory
+
+# ---------------------------------------------------------
+# SECTION 1: DEFINE TOOL ERRORS AND RESULTS
+# ---------------------------------------------------------
+# This section defines the basic error and result structures
+# used by the tools throughout the application.
+#
+# It includes:
+# - ToolError: A custom exception used to report expected,
+#   user-fixable errors during tool execution.
+# - ToolResult: A data class that stores the success status
+#   and output returned by a tool.
+#
+# These structures provide a consistent way to handle
+# errors and return execution results across different tools.
+
+class ToolError(Exception):
+    """Expected, user-fixable failure (bad path, no match, ...)."""
+
+@dataclass
+class ToolResult:
+    success: bool
+    output: str
+
+# ---------------------------------------------------------
+# SECTION 2: DEFINE BASE TOOL CLASSES
+# ---------------------------------------------------------
+# This section defines the abstract base classes that
+# provide common functionality for all tools.
+#
+# It includes:
+# - Tool: The common interface that every tool must follow.
+# - WorkspaceTool: A specialized base class for tools that
+#   operate on files and directories inside the workspace.
+#
+# The Tool class defines common attributes such as the tool
+# name, description, parameters, and confirmation requirement.
+# It also requires every tool to implement its own run() method.
+#
+# WorkspaceTool provides shared functionality for resolving
+# paths, checking workspace boundaries, converting paths
+# to relative paths, and identifying ignored directories.
+#
+# These base classes help maintain consistency and reduce
+# code duplication across individual tool implementations.
+
+class Tool(ABC):
+    name: str = ""
+    description: str = ""
+    parameters: dict[str, str] = {}              # param name -> description
+    optional_parameters: tuple[str, ...] = ()
+    dangerous: bool = False                      # asks for confirmation if enabled
+
+    @abstractmethod
+    def run(self, **kwargs: Any) -> ToolResult: ...
+
+
+class WorkspaceTool(Tool):
+    """Tool that operates on files inside the workspace."""
+
+    def __init__(self, config: ToolConfig) -> None:
+        self.config = config
+        self.root = config.workspace.resolve()
+
+    def resolve(self, path: str) -> Path:
+        """Resolve a user path and refuse anything outside the workspace."""
+        p = (self.root / str(path)).resolve()
+        if p != self.root and not p.is_relative_to(self.root):
+            raise ToolError(f"Path '{path}' is outside the workspace.")
+        return p
+
+    def rel(self, p: Path) -> str:
+        try:
+            return str(p.relative_to(self.root)) or "."
+        except ValueError:
+            return str(p)
+
+    def is_ignored(self, p: Path) -> bool:
+        return any(part in self.config.ignored_dirs for part in p.relative_to(self.root).parts)
+
+# ---------------------------------------------------------
+# SECTION 3: DEFINE REUSABLE HELPER FUNCTIONS
+# ---------------------------------------------------------
+# This section contains helper functions that provide
+# common functionality required by multiple tools.
+#
+# It includes:
+# - _to_int(): Converts an input value into an integer
+#   and handles empty or invalid values.
+# - run_process(): Executes an external command as a
+#   subprocess and captures its standard output and errors.
+#
+# The run_process() function also handles execution timeouts
+# and missing commands, returning a ToolResult to indicate
+# whether the process completed successfully.
+#
+# These helper functions avoid repeating common logic
+# across different tool implementations.
+
+def _to_int(value: Any, name: str) -> int | None:
+    if value is None or value == "":
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"'{name}' must be an integer, got {value!r}.") from None
+
+
+def run_process(cmd: list[str], cwd: Path, timeout: int) -> ToolResult:
+    try:
+        proc = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        return ToolResult(False, f"Command timed out after {timeout}s.")
+    except FileNotFoundError:
+        return ToolResult(False, f"Command not found: {cmd[0]}")
+
+    out = ""
+    if proc.stdout:
+        out += f"[stdout]\n{proc.stdout}\n"
+    if proc.stderr:
+        out += f"[stderr]\n{proc.stderr}\n"
+    out += f"[exit code: {proc.returncode}]"
+    return ToolResult(proc.returncode == 0, out)
+
+# ---------------------------------------------------------
+# SECTION 4: IMPLEMENT FILE MANAGEMENT TOOLS
+# ---------------------------------------------------------
+# This section implements tools that allow the coding agent
+# to explore, read, create, modify, and search files inside
+# the configured workspace.
+#
+# All these tools inherit from WorkspaceTool and reuse its
+# common functionality for path resolution and workspace checks.
+#
+# It includes:
+# - ListDirectory: Lists files and folders in a directory.
+# - ReadFile: Reads a text file and returns numbered lines.
+# - WriteFile: Creates a new file or overwrites an existing file.
+# - EditFile: Replaces one unique occurrence of specific text.
+# - SearchCode: Searches Python files using regular expressions.
+#
+# These tools provide the coding agent with the basic file
+# operations required to understand and modify a project.
+
+class ListDirectory(WorkspaceTool):
+    name = "list_dir"
+    description = "List files and folders in a directory (folders end with '/')."
+    parameters = {"path": "Directory relative to workspace (default '.')"}
+    optional_parameters = ("path",)
+
+    def run(self, path: str = ".") -> ToolResult:
+        d = self.resolve(path)
+        if not d.is_dir():
+            raise ToolError(f"'{path}' is not a directory.")
+        entries = sorted(d.iterdir(), key=lambda e: (not e.is_dir(), e.name.lower()))
+        lines = [
+            e.name + ("/" if e.is_dir() else "")
+            for e in entries
+            if e.name not in self.config.ignored_dirs
+        ]
+        return ToolResult(True, "\n".join(lines) or "(empty directory)")
+
+
+class ReadFile(WorkspaceTool):
+    name = "read_file"
+    description = "Read a text file. Output is prefixed with line numbers."
+    parameters = {
+        "path": "File path relative to workspace",
+        "start_line": "First line to read, 1-based (optional)",
+        "end_line": "Last line to read, inclusive (optional)",
+    }
+    optional_parameters = ("start_line", "end_line")
+
+    def run(self, path: str, start_line: Any = None, end_line: Any = None) -> ToolResult:
+        f = self.resolve(path)
+        if not f.is_file():
+            raise ToolError(f"File not found: {path}")
+        try:
+            lines = f.read_text(encoding="utf-8").splitlines()
+        except UnicodeDecodeError:
+            raise ToolError(f"'{path}' is not a UTF-8 text file.") from None
+
+        start = max(_to_int(start_line, "start_line") or 1, 1)
+        end = _to_int(end_line, "end_line") or len(lines)
+        selected = lines[start - 1:end]
+        numbered = "\n".join(f"{i:4d} | {l}" for i, l in enumerate(selected, start))
+        return ToolResult(True, numbered or "(empty file)")
+
+
+class WriteFile(WorkspaceTool):
+    name = "write_file"
+    description = (
+        "Create a file or overwrite it completely with the given content. "
+        "Parent folders are created. Python files are syntax-checked."
+    )
+    parameters = {"path": "File path relative to workspace", "content": "Full file content"}
+    dangerous = True
+
+    def run(self, path: str, content: str) -> ToolResult:
+        f = self.resolve(path)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(str(content), encoding="utf-8")
+        msg = f"Wrote {len(str(content))} chars to {self.rel(f)}."
+        if f.suffix == ".py":
+            try:
+                compile(str(content), str(f), "exec")
+            except SyntaxError as e:
+                return ToolResult(
+                    False, f"{msg}\nWARNING: SyntaxError at line {e.lineno}: {e.msg}. Fix it."
+                )
+        return ToolResult(True, msg)
+
+
+class EditFile(WorkspaceTool):
+    name = "edit_file"
+    description = (
+        "Replace one exact occurrence of `old_text` with `new_text` in a file. "
+        "`old_text` must match exactly (including whitespace) and be unique. "
+        "Prefer this over write_file for small changes."
+    )
+    parameters = {
+        "path": "File path relative to workspace",
+        "old_text": "Exact text to find (must occur exactly once)",
+        "new_text": "Replacement text",
+    }
+    dangerous = True
+
+    def run(self, path: str, old_text: str, new_text: str) -> ToolResult:
+        f = self.resolve(path)
+        if not f.is_file():
+            raise ToolError(f"File not found: {path}")
+        text = f.read_text(encoding="utf-8")
+        count = text.count(str(old_text))
+        if count == 0:
+            raise ToolError("old_text not found. Use read_file and copy the text exactly.")
+        if count > 1:
+            raise ToolError(f"old_text occurs {count} times; include more context to make it unique.")
+        new = text.replace(str(old_text), str(new_text), 1)
+        f.write_text(new, encoding="utf-8")
+        msg = f"Edited {self.rel(f)}."
+        if f.suffix == ".py":
+            try:
+                compile(new, str(f), "exec")
+            except SyntaxError as e:
+                return ToolResult(False, f"{msg}\nWARNING: SyntaxError at line {e.lineno}: {e.msg}.")
+        return ToolResult(True, msg)
+
+
+class SearchCode(WorkspaceTool):
+    name = "search_code"
+    description = "Regex search across .py files. Returns 'file:line: text' matches."
+    parameters = {
+        "pattern": "Python regular expression",
+        "path": "Directory or file to search (default '.')",
+    }
+    optional_parameters = ("path",)
+
+    def run(self, pattern: str, path: str = ".") -> ToolResult:
+        try:
+            rx = re.compile(str(pattern))
+        except re.error as e:
+            raise ToolError(f"Invalid regex: {e}") from None
+        base = self.resolve(path)
+        files = [base] if base.is_file() else sorted(base.rglob("*.py"))
+
+        results: list[str] = []
+        for f in files:
+            if self.is_ignored(f):
+                continue
+            try:
+                for n, line in enumerate(f.read_text(encoding="utf-8").splitlines(), 1):
+                    if rx.search(line):
+                        results.append(f"{self.rel(f)}:{n}: {line.strip()}")
+                        if len(results) >= self.config.max_search_results:
+                            results.append("... (more matches truncated)")
+                            return ToolResult(True, "\n".join(results))
+            except (UnicodeDecodeError, OSError):
+                continue
+        return ToolResult(True, "\n".join(results) or "No matches.")
+
+# ---------------------------------------------------------
+# SECTION 5: IMPLEMENT CODE EXECUTION TOOLS
+# ---------------------------------------------------------
+# This section implements tools that allow the coding agent
+# to execute Python scripts and approved terminal commands
+# inside the configured workspace.
+#
+# It includes:
+# - RunPython: Executes a Python script using the current
+#   Python interpreter and passes any supplied arguments.
+# - RunCommand: Executes a command only if it is included
+#   in the configured list of allowed commands.
+#
+# Both tools use the shared run_process() helper to execute
+# commands, enforce execution timeouts, and capture output.
+#
+# These tools allow the agent to run scripts, execute tests,
+# and perform approved development tasks.
+
+class RunPython(WorkspaceTool):
+    name = "run_python"
+    description = "Run a Python script from the workspace and return its output."
+    parameters = {
+        "path": "Script path relative to workspace",
+        "args": "Command-line arguments as one string (optional)",
+    }
+    optional_parameters = ("args",)
+    dangerous = True
+
+    def run(self, path: str, args: str = "") -> ToolResult:
+        f = self.resolve(path)
+        if not f.is_file():
+            raise ToolError(f"File not found: {path}")
+        cmd = [sys.executable, str(f), *shlex.split(str(args))]
+        return run_process(cmd, self.root, self.config.command_timeout)
+
+
+class RunCommand(WorkspaceTool):
+    name = "run_command"
+    description = (
+        "Run an allow-listed command (e.g. `pytest -q`, `python -m unittest`, "
+        "`ruff check .`, `mypy .`) in the workspace. No shell features (pipes, &&)."
+    )
+    parameters = {"command": "The command line to run"}
+    dangerous = True
+
+    def run(self, command: str) -> ToolResult:
+        try:
+            parts = shlex.split(str(command))
+        except ValueError as e:
+            raise ToolError(f"Could not parse command: {e}") from None
+        if not parts:
+            raise ToolError("Empty command.")
+        if parts[0] not in self.config.allowed_commands:
+            raise ToolError(
+                f"'{parts[0]}' is not allowed. Allowed: {', '.join(self.config.allowed_commands)}"
+            )
+        if parts[0] in ("python", "python3"):
+            parts[0] = sys.executable
+        return run_process(parts, self.root, self.config.command_timeout)
+
+# ---------------------------------------------------------
+# SECTION 6: IMPLEMENT THE LONG-TERM MEMORY TOOL
+# ---------------------------------------------------------
+# This section implements a tool that allows the coding agent
+# to save important project-related information in long-term memory.
+#
+# It uses the LongTermMemory class to store notes that remain
+# available across different coding agent sessions.
+#
+# Examples of information that can be saved include:
+# - Project-specific coding conventions.
+# - Instructions for running tests.
+# - Important implementation details.
+# - Known issues or project-specific limitations.
+#
+# This allows the coding agent to retain useful project knowledge
+# instead of having to rediscover the same information
+# in every new conversation.
+
+class Remember(Tool):
+    name = "remember"
+    description = (
+        "Save a short, durable note about this project (conventions, how to run "
+        "tests, gotchas). Notes persist across sessions."
+    )
+    parameters = {"note": "One concise sentence"}
+
+    def __init__(self, long_term: LongTermMemory) -> None:
+        self.long_term = long_term
+
+    def run(self, note: str) -> ToolResult:
+        self.long_term.add_note(str(note))
+        return ToolResult(True, "Note saved.")
+
+# ---------------------------------------------------------
+# SECTION 7: IMPLEMENT THE TOOL REGISTRY
+# ---------------------------------------------------------
+# This section implements the ToolRegistry class, which acts
+# as the central manager for all tools available to the
+# coding agent.
+#
+# It is responsible for:
+# - Registering tools and storing them by their names.
+# - Retrieving tools using their registered names.
+# - Providing a list of all available tool names.
+# - Generating tool descriptions for the LLM system prompt.
+# - Validating the arguments supplied when a tool is called.
+# - Executing the requested tool and handling execution errors.
+# - Limiting the amount of output returned by each tool.
+#
+# The registry provides a common interface through which
+# the coding agent can discover and execute different tools.
+
+class ToolRegistry:
+    def __init__(self, config: ToolConfig) -> None:
+        self.config = config
+        self._tools: dict[str, Tool] = {}
+
+    def register(self, tool: Tool) -> None:
+        self._tools[tool.name] = tool
+
+    def get(self, name: str) -> Tool | None:
+        return self._tools.get(name)
+
+    @property
+    def names(self) -> list[str]:
+        return sorted(self._tools)
+
+    def describe(self) -> str:
+        """Human/LLM-readable tool catalogue for the system prompt."""
+        blocks = []
+        for t in self._tools.values():
+            params = ", ".join(
+                p + ("?" if p in t.optional_parameters else "") for p in t.parameters
+            )
+            lines = [f"- {t.name}({params}): {t.description}"]
+            lines += [f"    {p}: {d}" for p, d in t.parameters.items()]
+            blocks.append("\n".join(lines))
+        return "\n".join(blocks)
+
+    def execute(self, name: str, args: dict[str, Any]) -> ToolResult:
+        tool = self.get(name)
+        if tool is None:
+            return ToolResult(False, f"Unknown tool '{name}'. Available: {', '.join(self.names)}")
+
+        missing = [
+            p for p in tool.parameters
+            if p not in tool.optional_parameters and p not in args
+        ]
+        unknown = [a for a in args if a not in tool.parameters]
+        if missing or unknown:
+            problems = []
+            if missing:
+                problems.append(f"missing arguments: {', '.join(missing)}")
+            if unknown:
+                problems.append(f"unknown arguments: {', '.join(unknown)}")
+            return ToolResult(False, f"Bad call to {name}: {'; '.join(problems)}.")
+
+        try:
+            result = tool.run(**args)
+        except ToolError as e:
+            return ToolResult(False, f"Error: {e}")
+        except Exception as e:  # never let a tool crash the agent loop
+            return ToolResult(False, f"Unexpected {type(e).__name__}: {e}")
+
+        limit = self.config.max_output_chars
+        if len(result.output) > limit:
+            half = limit // 2
+            result.output = (
+                result.output[:half]
+                + f"\n... [{len(result.output) - limit} chars truncated] ...\n"
+                + result.output[-half:]
+            )
+        return result
+
+# ---------------------------------------------------------
+# SECTION 8: BUILD THE DEFAULT TOOL REGISTRY
+# ---------------------------------------------------------
+# This function creates and initializes the default collection
+# of tools that are available to the coding agent.
+#
+# It performs the following operations:
+# 1. Creates a new ToolRegistry using the supplied configuration.
+# 2. Initializes all built-in tools required by the coding agent.
+# 3. Registers each tool in the registry.
+# 4. Returns the completed registry.
+#
+# The default registry includes tools for:
+# - Listing files and directories.
+# - Reading file contents.
+# - Creating and modifying files.
+# - Searching Python source code.
+# - Executing Python scripts.
+# - Running approved terminal commands.
+# - Saving important project information in long-term memory.
+#
+# This function acts as the central initialization point
+# for making all default tools available to the coding agent.
+
+def build_default_registry(config: ToolConfig, long_term: LongTermMemory) -> ToolRegistry:
+    registry = ToolRegistry(config)
+    for tool in (
+        ListDirectory(config),
+        ReadFile(config),
+        WriteFile(config),
+        EditFile(config),
+        SearchCode(config),
+        RunPython(config),
+        RunCommand(config),
+        Remember(long_term),
+    ):
+        registry.register(tool)
+    return registry
