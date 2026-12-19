@@ -38,7 +38,7 @@ from pathlib import Path
 @dataclass
 class LLMConfig:
     provider: str = "ollama"            # key in llm.PROVIDERS ("ollama", "custom", ...)
-    model: str = "qwen2.5-coder:7b"
+    model: str = "qwen2.5-coder:0.5b"
     base_url: str = "http://localhost:11434"
     api_key: str | None = None          # unused by Ollama, used by the custom API
     temperature: float = 0.1
