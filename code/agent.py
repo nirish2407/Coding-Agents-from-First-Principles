@@ -248,6 +248,7 @@ class Agent:
         steps: list[AgentStep] = []
         parse_failures = 0
         read_file_calls: set[tuple[str, str, str]] = set()
+        duplicate_read_attempts = 0
 
         for step_no in range(1, self.config.max_steps + 1):
             # 1. Ask the model what to do next.
@@ -299,6 +300,7 @@ class Agent:
                     str(step.args.get("end_line", "") or ""),
                 )
                 if read_key in read_file_calls:
+                    duplicate_read_attempts += 1
                     step.observation = (
                         f"Skipped duplicate read_file call for {path!r} with the same line range. "
                         "Use the earlier observation, read a different line range, or choose another tool."
@@ -310,6 +312,14 @@ class Agent:
                     })
                     self._record(step)
                     steps.append(step)
+                    if duplicate_read_attempts >= 3:
+                        answer = (
+                            "Stopped early: the model repeatedly requested file contents it had "
+                            "already read. The task may be incomplete; try a narrower task or "
+                            "review the available observations."
+                        )
+                        self.memory.add("assistant", f"[Stopped] {answer}")
+                        return AgentResult(answer, False, steps)
                     continue
 
             if tool and tool.dangerous and self.config.require_confirmation:
@@ -323,6 +333,7 @@ class Agent:
             result = self.tools.execute(step.action, step.args)
             if tool and tool.dangerous:
                 read_file_calls.clear()      # files may have changed
+                duplicate_read_attempts = 0
             elif read_key and result.success:
                 read_file_calls.add(read_key)
             step.observation, step.success = result.output, result.success
