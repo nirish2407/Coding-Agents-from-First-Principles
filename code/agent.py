@@ -289,6 +289,7 @@ class Agent:
 
             # 4. Execute the tool (optionally asking permission first).
             tool = self.tools.get(step.action)
+            read_key = None
             if step.action == "read_file":
                 path = str(step.args.get("path", ""))
                 resolved = (self.tools.config.workspace / path).resolve()
@@ -303,10 +304,13 @@ class Agent:
                         "Use the earlier observation, read a different line range, or choose another tool."
                     )
                     step.success = False
+                    self.on_event("observation", {
+                        "success": step.success,
+                        "output": step.observation,
+                    })
                     self._record(step)
                     steps.append(step)
                     continue
-                read_file_calls.add(read_key)
 
             if tool and tool.dangerous and self.config.require_confirmation:
                 allowed = self.confirm(step.action, step.args) if self.confirm else False
@@ -317,6 +321,10 @@ class Agent:
                     continue
 
             result = self.tools.execute(step.action, step.args)
+            if tool and tool.dangerous:
+                read_file_calls.clear()      # files may have changed
+            elif read_key and result.success:
+                read_file_calls.add(read_key)
             step.observation, step.success = result.output, result.success
             self.on_event("observation", {"success": result.success, "output": result.output})
 
