@@ -92,7 +92,7 @@ class AgentConfig:
 class ToolConfig:
     workspace: Path = field(default_factory=lambda: Path.cwd())
     command_timeout: int = 60           # seconds for run_python / run_command
-    max_output_chars: int = 6000        # cap on any single tool output
+    max_output_chars: int = 12000       # cap on any single tool output
     max_search_results: int = 50
     allowed_commands: tuple[str, ...] = (
         "python", "python3", "pytest", "ruff", "black", "mypy", "flake8",
@@ -122,8 +122,8 @@ class ToolConfig:
 
 @dataclass
 class ContextConfig:
-    max_context_chars: int = 24000      # ~6k tokens; tune to your model's window
-    max_observation_chars: int = 4000   # tool output kept in history
+    max_context_chars: int = 48000      # ~6k tokens; tune to your model's window
+    max_observation_chars: int = 10000  # tool output kept in history
     tree_max_entries: int = 80          # files shown in the workspace snapshot
 
 # ---------------------------------------------------------
