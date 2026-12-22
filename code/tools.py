@@ -344,6 +344,77 @@ class SearchCode(WorkspaceTool):
         return ToolResult(True, "\n".join(results) or "No matches.")
 
 
+class FindReferences(WorkspaceTool):
+    name = "find_references"
+    description = (
+        "Find lines in Python files that define, use or import a name "
+        "(function, class, variable or attribute). Matches by name only, "
+        "so unrelated items with the same name are included."
+    )
+    parameters = {
+        "symbol": "Bare name, without dots or parentheses",
+        "path": "Directory or file to search (default '.')",
+    }
+    optional_parameters = ("path",)
+
+    def run(self, symbol: str, path: str = ".") -> ToolResult:
+        symbol = str(symbol).strip()
+        if not symbol.isidentifier():
+            raise ToolError(f"'{symbol}' is not a valid Python name.")
+
+        base = self.resolve(path)
+        if not base.exists():
+            raise ToolError(f"Path not found: {path}")
+        if base.is_file() and base.suffix != ".py":
+            raise ToolError(f"'{path}' is not a Python file.")
+        files = [base] if base.is_file() else sorted(base.rglob("*.py"))
+
+        results: list[str] = []
+        skipped: list[str] = []
+        limit = self.config.max_search_results
+
+        for file in files:
+            if self.is_ignored(file):
+                continue
+            try:
+                source = file.read_text(encoding="utf-8")
+                tree = ast.parse(source)
+            except (OSError, ValueError, SyntaxError):
+                skipped.append(self.rel(file))
+                continue
+
+            matched_lines: set[int] = set()
+            for node in ast.walk(tree):
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    matched = node.name == symbol
+                elif isinstance(node, ast.Name):
+                    matched = node.id == symbol
+                elif isinstance(node, ast.Attribute):
+                    matched = node.attr == symbol
+                elif isinstance(node, ast.alias):
+                    matched = symbol in (node.name, node.asname)
+                elif isinstance(node, ast.arg):
+                    matched = node.arg == symbol
+                else:
+                    matched = False
+
+                if matched:
+                    matched_lines.add(node.lineno)
+
+            source_lines = source.split("\n")
+            for n in sorted(matched_lines):
+                results.append(f"{self.rel(file)}:{n}: {source_lines[n - 1].strip()}")
+
+            if len(results) > limit:
+                results = results[:limit] + ["... (more matches truncated)"]
+                break
+
+        output = "\n".join(results) or f"No references found for '{symbol}'."
+        if skipped:
+            output += f"\nSkipped unparsable files: {', '.join(skipped)}"
+        return ToolResult(True, output)
+
+
 class GetProjectStructure(WorkspaceTool):
     name = "get_project_structure"
     description = "Generate a project directory tree showing files and folders."
@@ -604,6 +675,7 @@ def build_default_registry(config: ToolConfig, long_term: LongTermMemory) -> Too
         EditFile(config),
         GetFileOutline(config),
         SearchCode(config),
+        FindReferences(config),
         GetProjectStructure(config),
         RunPython(config),
         RunCommand(config),
