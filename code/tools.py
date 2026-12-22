@@ -15,6 +15,7 @@ Responsibilities:
 from __future__ import annotations
 
 import re
+import ast
 import shlex
 import subprocess
 import sys
@@ -166,6 +167,7 @@ def run_process(cmd: list[str], cwd: Path, timeout: int) -> ToolResult:
 # - ReadFile: Reads a text file and returns numbered lines.
 # - WriteFile: Creates a new file or overwrites an existing file.
 # - EditFile: Replaces one unique occurrence of specific text.
+# - GetFileOutline: Extracts functions and classes from a Python file.
 # - SearchCode: Searches Python files using regular expressions.
 #
 # These tools provide the coding agent with the basic file
@@ -275,6 +277,40 @@ class EditFile(WorkspaceTool):
         return ToolResult(True, msg)
 
 
+class GetFileOutline(WorkspaceTool):
+    name = "get_file_outline"
+    description = "Outline the classes and functions in a Python file, with line numbers."
+    parameters = {"path": "Python file path relative to workspace"}
+
+    def run(self, path: str) -> ToolResult:
+        f = self.resolve(path)
+        if not f.is_file():
+            raise ToolError(f"File not found: {path}")
+        try:
+            tree = ast.parse(f.read_text(encoding="utf-8"))
+        except (SyntaxError, UnicodeDecodeError) as e:
+            raise ToolError(f"Cannot parse '{path}': {e}") from None
+
+        items: list[str] = []
+
+        def visit(node: ast.AST, depth: int) -> None:
+            for child in ast.iter_child_nodes(node):
+                child_depth = depth
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    if isinstance(child, ast.ClassDef):
+                        kind = "class"
+                    elif isinstance(child, ast.AsyncFunctionDef):
+                        kind = "async def"
+                    else:
+                        kind = "def"
+                    items.append(f"{'  ' * depth}{kind} {child.name} (line {child.lineno})")
+                    child_depth += 1
+                visit(child, child_depth)
+
+        visit(tree, 0)
+        return ToolResult(True, "\n".join(items) or "No definitions found.")
+
+
 class SearchCode(WorkspaceTool):
     name = "search_code"
     description = "Regex search across .py files. Returns 'file:line: text' matches."
@@ -306,6 +342,58 @@ class SearchCode(WorkspaceTool):
             except (UnicodeDecodeError, OSError):
                 continue
         return ToolResult(True, "\n".join(results) or "No matches.")
+
+
+class GetProjectStructure(WorkspaceTool):
+    name = "get_project_structure"
+    description = "Generate a project directory tree showing files and folders."
+    parameters = {
+        "path": "Root directory relative to workspace (default '.')",
+        "max_depth": "Maximum directory depth (default 4)",
+    }
+    optional_parameters = ("path", "max_depth")
+
+    def run(self, path: str = ".", max_depth: Any = 4) -> ToolResult:
+        root = self.resolve(path)
+        if not root.is_dir():
+            raise ToolError(f"'{path}' is not a directory.")
+
+        depth_limit = _to_int(max_depth, "max_depth")
+        if depth_limit is None:
+            depth_limit = 4
+        if depth_limit < 0:
+            raise ToolError("max_depth cannot be negative.")
+
+        lines = [root.name + "/"]
+
+        def scan(directory: Path, prefix: str, depth: int) -> None:
+            if depth >= depth_limit:
+                return
+
+            try:
+                entries = sorted(
+                    (e for e in directory.iterdir() if e.name not in self.config.ignored_dirs),
+                    key=lambda e: (not e.is_dir(), e.name.lower()),
+                )
+            except OSError:
+                lines.append(prefix + "└── [unreadable]")
+                return
+
+            for index, entry in enumerate(entries):
+                is_last = index == len(entries) - 1
+                connector = "└── " if is_last else "├── "
+                is_link = entry.is_symlink()
+                is_dir = entry.is_dir()
+                suffix = "@" if is_link else "/" if is_dir else ""
+                lines.append(prefix + connector + entry.name + suffix)
+
+                if is_dir and not is_link:
+                    extension = "    " if is_last else "│   "
+                    scan(entry, prefix + extension, depth + 1)
+
+        scan(root, "", 0)
+        return ToolResult(True, "\n".join(lines))
+
 
 # ---------------------------------------------------------
 # SECTION 5: IMPLEMENT CODE EXECUTION TOOLS
@@ -514,7 +602,9 @@ def build_default_registry(config: ToolConfig, long_term: LongTermMemory) -> Too
         ReadFile(config),
         WriteFile(config),
         EditFile(config),
+        GetFileOutline(config),
         SearchCode(config),
+        GetProjectStructure(config),
         RunPython(config),
         RunCommand(config),
         Remember(long_term),
