@@ -247,6 +247,7 @@ class Agent:
         self.memory.add("user", task, is_task=True)
         steps: list[AgentStep] = []
         parse_failures = 0
+        read_file_calls: set[tuple[str, str, str]] = set()
 
         for step_no in range(1, self.config.max_steps + 1):
             # 1. Ask the model what to do next.
@@ -288,6 +289,25 @@ class Agent:
 
             # 4. Execute the tool (optionally asking permission first).
             tool = self.tools.get(step.action)
+            if step.action == "read_file":
+                path = str(step.args.get("path", ""))
+                resolved = (self.tools.config.workspace / path).resolve()
+                read_key = (
+                    str(resolved),
+                    str(step.args.get("start_line", "1") or "1"),
+                    str(step.args.get("end_line", "") or ""),
+                )
+                if read_key in read_file_calls:
+                    step.observation = (
+                        f"Skipped duplicate read_file call for {path!r} with the same line range. "
+                        "Use the earlier observation, read a different line range, or choose another tool."
+                    )
+                    step.success = False
+                    self._record(step)
+                    steps.append(step)
+                    continue
+                read_file_calls.add(read_key)
+
             if tool and tool.dangerous and self.config.require_confirmation:
                 allowed = self.confirm(step.action, step.args) if self.confirm else False
                 if not allowed:
