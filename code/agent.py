@@ -300,8 +300,8 @@ class Agent:
                 )
                 if read_key in read_file_calls:
                     step.observation = (
-                        f"Skipped duplicate read_file call for {path!r} with the same line range. "
-                        "Use the earlier observation, read a different line range, or choose another tool."
+                        f"File already read, check previous context/tokens. Skipped duplicate read_file call for {path!r} with the same line range. "
+                        "Use the earlier observation." # , read a different line range, or choose another tool."
                     )
                     step.success = False
                     self.on_event("observation", {
