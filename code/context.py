@@ -22,6 +22,7 @@ from config import ContextConfig, ToolConfig
 from llm import Message
 from memory import ConversationMemory, LongTermMemory
 from prompts import build_system_prompt
+from skills import available_skills
 
 # ---------------------------------------------------------
 # SECTION 1: DEFINE THE CONTEXT MANAGER CLASS
@@ -222,6 +223,13 @@ class ContextManager:
         instructions = self.agent_instructions()
         if instructions:
             prompt += "\n\n" + instructions
+        skills = available_skills()
+        if skills:
+            catalog = "\n".join(f"- {name}: {description}" for name, description in skills.items())
+            prompt += (
+                "\n\n## Available skills\n"
+                "Use load_skill with the name when a skill applies to the task.\n" + catalog
+            )
         system = {
             "role": "system",
             "content": prompt,

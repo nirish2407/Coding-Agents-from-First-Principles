@@ -26,6 +26,7 @@ from typing import Any
 
 from config import ToolConfig
 from memory import LongTermMemory
+from skills import load_skill
 
 # ---------------------------------------------------------
 # SECTION 1: DEFINE TOOL ERRORS AND RESULTS
@@ -546,6 +547,18 @@ class RunCommand(WorkspaceTool):
 # instead of having to rediscover the same information
 # in every new conversation.
 
+class LoadSkill(Tool):
+    name = "load_skill"
+    description = "Load the instructions for a relevant skill from the available skills list."
+    parameters = {"name": "Skill name from the available skills list"}
+
+    def run(self, name: str) -> ToolResult:
+        try:
+            return ToolResult(True, load_skill(name))
+        except ValueError as exc:
+            raise ToolError(str(exc)) from None
+
+
 class Remember(Tool):
     name = "remember"
     description = (
@@ -679,6 +692,7 @@ def build_default_registry(config: ToolConfig, long_term: LongTermMemory) -> Too
         GetProjectStructure(config),
         RunPython(config),
         RunCommand(config),
+        LoadSkill(),
         Remember(long_term),
     ):
         registry.register(tool)
