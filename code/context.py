@@ -158,6 +158,38 @@ class ContextManager:
                     return "\n".join(entries)
         return "\n".join(entries) or "(empty workspace)"
 
+    def agent_instructions(self) -> str:
+        """Load the agent guide and the selected workspace's root guidance."""
+        root = self.tool_config.workspace.resolve()
+        guide = Path(__file__).resolve().parent.parent / "AGENTS.md"
+        sections: list[str] = []
+        seen: set[Path] = set()
+
+        for label, path in (
+            ("Coding agent guide", guide),
+            ("Workspace guidance", root / "AGENTS.md"),
+        ):
+            resolved = path.resolve()
+
+            if resolved in seen or not resolved.is_file():
+                continue
+
+            if label == "Workspace guidance" and not resolved.is_relative_to(root):
+                continue
+
+            seen.add(resolved)
+
+            try:
+                content = resolved.read_text(encoding="utf-8").strip()
+            except (OSError, UnicodeError):
+                sections.append(f"{label}: could not read AGENTS.md.")
+                continue
+
+            if content:
+                sections.append(f"## {label}\n{self.truncate_observation(content)}")
+
+        return "\n\n".join(sections)
+
     # -----------------------------------------------------
     # SECTION 1.4: BUILD THE LLM CONTEXT
     # -----------------------------------------------------
@@ -182,13 +214,17 @@ class ContextManager:
     # has been omitted.
 
     def build(self) -> list[Message]:
+        prompt = build_system_prompt(
+            tools=self.tools_description,
+            notes=self.long_term.as_text(),
+            tree=self.workspace_tree(),
+        )
+        instructions = self.agent_instructions()
+        if instructions:
+            prompt += "\n\n" + instructions
         system = {
             "role": "system",
-            "content": build_system_prompt(
-                tools=self.tools_description,
-                notes=self.long_term.as_text(),
-                tree=self.workspace_tree(),
-            ),
+            "content": prompt,
         }
 
         history = self.memory.messages
