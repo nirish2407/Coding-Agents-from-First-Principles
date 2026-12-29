@@ -161,7 +161,7 @@ class ContextManager:
     def agent_instructions(self) -> str:
         """Load the agent guide and the selected workspace's root guidance."""
         root = self.tool_config.workspace.resolve()
-        guide = Path(__file__).resolve().parent.parent / "AGENTS.md"
+        guide = Path(__file__).resolve().parent / "AGENTS.md"
         sections: list[str] = []
         seen: set[Path] = set()
 
